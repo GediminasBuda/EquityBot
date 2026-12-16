@@ -56,6 +56,25 @@ def _df_val(df: pd.DataFrame, row_key: str, col_idx: int = 0) -> Optional[float]
     return None
 
 
+def _df_val_any(df: pd.DataFrame, row_keys, col_idx: int = 0) -> Optional[float]:
+    """Like _df_val, but tries several row names in order and returns the first hit.
+    yfinance row names vary by market — e.g. Japanese (.T) income statements have
+    "Operating Revenue" but no "Total Revenue", and "Normalized EBITDA" but no
+    "EBITDA"."""
+    for key in row_keys:
+        v = _df_val(df, key, col_idx)
+        if v is not None:
+            return v
+    return None
+
+
+# Row-name fallbacks for the annual and quarterly income statement.
+_REVENUE_KEYS = ("Total Revenue", "Operating Revenue")
+_EBIT_KEYS    = ("Operating Income", "EBIT", "Total Operating Income As Reported")
+_EBITDA_KEYS  = ("EBITDA", "Normalized EBITDA")
+_EPS_KEYS     = ("Diluted EPS", "Basic EPS")
+
+
 class YFinanceAdapter:
     """
     Fetches company data from Yahoo Finance via the yfinance library.
@@ -442,6 +461,28 @@ class YFinanceAdapter:
             try:
                 hist = yt.history(period="max", interval="1mo")
                 if hist is not None and not hist.empty:
+                    # When .info is blocked (Streamlit Cloud rate limit), price,
+                    # shares and market cap are all empty. Fill them from data we
+                    # already have: last monthly close and latest annual shares.
+                    _gbx = 100.0 if ticker.upper().endswith(".L") else 1.0
+                    if company.current_price is None:
+                        try:
+                            company.current_price = float(hist["Close"].dropna().iloc[-1])
+                        except Exception:
+                            pass
+                    if company.shares_outstanding is None:
+                        _la_sh = next(
+                            (company.annual_financials[y].shares_outstanding
+                             for y in sorted(company.annual_financials, reverse=True)
+                             if company.annual_financials[y].shares_outstanding),
+                            None,
+                        )
+                        if _la_sh:
+                            company.shares_outstanding = _la_sh
+                    if (company.market_cap is None and company.current_price
+                            and company.shares_outstanding):
+                        company.market_cap = company.current_price / _gbx * company.shares_outstanding
+
                     # current shares in millions (from CompanyData, set above)
                     current_shares_m = company.shares_outstanding  # millions
 
@@ -641,10 +682,15 @@ class YFinanceAdapter:
             af = company.annual_financials.get(year, AnnualFinancials(year=year))
 
             # Income statement
-            af.revenue     = _df_val(financials, "Total Revenue", financials.columns.get_loc(col))
-            af.gross_profit= _df_val(financials, "Gross Profit", financials.columns.get_loc(col))
-            af.ebit        = _df_val(financials, "Operating Income", financials.columns.get_loc(col))
-            af.ebitda      = _df_val(financials, "EBITDA", financials.columns.get_loc(col))
+            _ci = financials.columns.get_loc(col)
+            af.revenue     = _df_val_any(financials, _REVENUE_KEYS, _ci)
+            af.gross_profit= _df_val(financials, "Gross Profit", _ci)
+            af.ebit        = _df_val_any(financials, _EBIT_KEYS, _ci)
+            af.ebitda      = _df_val_any(financials, _EBITDA_KEYS, _ci)
+            if af.ebitda is None and af.ebit is not None:
+                _da = _df_val(financials, "Reconciled Depreciation", _ci)
+                if _da is not None:
+                    af.ebitda = af.ebit + abs(_da)
             af.net_income  = _df_val(financials, "Net Income", financials.columns.get_loc(col))
             af.sga         = _df_val(financials, "Selling General And Administration",
                                      financials.columns.get_loc(col))
@@ -652,8 +698,7 @@ class YFinanceAdapter:
                                               financials.columns.get_loc(col))
             af.total_operating_expenses = _df_val(financials, "Operating Expense",
                                                   financials.columns.get_loc(col))
-            af.eps_diluted = _df_val(financials, "Diluted EPS",
-                                     financials.columns.get_loc(col))
+            af.eps_diluted = _df_val_any(financials, _EPS_KEYS, _ci)
 
             # EPS is per-share, not in millions — correct the scale
             if af.eps_diluted is not None:
@@ -664,17 +709,21 @@ class YFinanceAdapter:
             # non-US stocks. Summing the 4 individual quarters gives the true FY.
             if q_financials is not None and not q_financials.empty:
                 _overrides: list[str] = []
-                for row_key, attr in [
-                    ("Total Revenue",    "revenue"),
-                    ("Gross Profit",     "gross_profit"),
-                    ("Operating Income", "ebit"),
-                    ("EBITDA",           "ebitda"),
-                    ("Net Income",       "net_income"),
+                for row_keys, attr in [
+                    (_REVENUE_KEYS,     "revenue"),
+                    (("Gross Profit",), "gross_profit"),
+                    (_EBIT_KEYS,        "ebit"),
+                    (_EBITDA_KEYS,      "ebitda"),
+                    (("Net Income",),   "net_income"),
                 ]:
                     annual_val = getattr(af, attr)
-                    q_sum = self._sum_quarterly(
-                        q_financials, row_key, year, fiscal_month_end
-                    )
+                    q_sum = None
+                    for row_key in row_keys:
+                        q_sum = self._sum_quarterly(
+                            q_financials, row_key, year, fiscal_month_end
+                        )
+                        if q_sum is not None:
+                            break
                     if q_sum is not None and (
                         annual_val is None
                         or (annual_val > 0 and q_sum > annual_val * 1.10)
@@ -752,6 +801,11 @@ class YFinanceAdapter:
                 capex = _df_val(cashflow, "Capital Expenditure", idx)
                 if capex is not None:
                     af.capex = abs(capex)  # yfinance reports as negative
+
+            # EPS fallback: some markets (e.g. Japan .T) have no EPS row at all.
+            if (af.eps_diluted is None and af.net_income is not None
+                    and af.shares_outstanding and af.shares_outstanding > 0):
+                af.eps_diluted = af.net_income / af.shares_outstanding  # both in millions
 
             # Derive what we can
             af.calculate_derived()
