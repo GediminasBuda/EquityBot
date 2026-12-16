@@ -4269,7 +4269,9 @@ if st.session_state.report_result:
 
         price_str  = (f"{company.current_price:.2f} {company.currency_price or ''}"
                       if company.current_price else "n/a")
-        cap_str    = (_fmt_b(company.market_cap) + f" {company.currency or ''}"
+        from data_sources.currency_fallback import major_currency
+        _cap_ccy   = major_currency(company.currency_price or company.currency) or ""
+        cap_str    = (_fmt_b(company.market_cap) + f" {_cap_ccy}"
                       if company.market_cap else "n/a")
         pe_str     = f"{company.pe_ratio:.1f}x" if company.pe_ratio else "n/a"
         roe_str    = f"{company.roe*100:.1f}%"  if company.roe else "n/a"

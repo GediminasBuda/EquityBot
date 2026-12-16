@@ -199,6 +199,13 @@ class DataManager:
                             )
                     except Exception as e:
                         logger.warning(f"[DataManager] Yahoo fundamentals patch failed for cached {ticker}: {e}")
+                # Same for entries cached while .info was blocked: no currency.
+                try:
+                    from .currency_fallback import fill_missing_currency
+                    if fill_missing_currency(cached):
+                        self._save_cache(ticker, cached)
+                except Exception as e:
+                    logger.warning(f"[DataManager] Currency patch failed for cached {ticker}: {e}")
                 return cached
 
         # ── Tier 1a: yfinance ─────────────────────────────────────────────────
@@ -427,6 +434,13 @@ class DataManager:
                         company.market_cap = snap["price"] * company.shares_outstanding
             except Exception as e:
                 logger.debug(f"[DataManager] Yahoo chart fallback failed: {e}")
+
+        # ── Currency safety net (no-op when a source already supplied both) ────
+        try:
+            from .currency_fallback import fill_missing_currency
+            fill_missing_currency(company)
+        except Exception as e:
+            logger.warning(f"[DataManager] Currency fallback failed for {ticker}: {e}")
 
         # ── Historical year-end prices via yfinance + Alpha Vantage ───────────
         # On Streamlit Cloud Yahoo Finance often blocks .info() but

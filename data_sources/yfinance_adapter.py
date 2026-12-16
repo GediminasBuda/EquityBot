@@ -525,6 +525,31 @@ class YFinanceAdapter:
             except Exception as e:
                 logger.warning(f"[yfinance] Could not compute historical valuations for {ticker}: {e}")
 
+            # ── Currency ──────────────────────────────────────────────────────
+            # Both currencies come from .info; when it is blocked, read them
+            # from the chart metadata and the fundamentals-timeseries API.
+            _dual_ccy = False
+            try:
+                from .currency_fallback import fill_missing_currency, major_currency
+                _hint = None
+                if not company.currency_price:
+                    try:
+                        _hint = (yt.history_metadata or {}).get("currency")
+                    except Exception:
+                        _hint = None
+                fill_missing_currency(company, trading_hint=_hint)
+                # Flag true dual-currency companies (e.g. INFY.NS: INR quote,
+                # USD statements) so reports label the statements correctly and
+                # calculate_current_ratios() does not mix the two currencies.
+                # GBp vs GBP is the same currency, not a dual one.
+                if company.currency and company.currency_price:
+                    _dual_ccy = (major_currency(company.currency)
+                                 != major_currency(company.currency_price))
+                    if _dual_ccy:
+                        company.currency_financials = company.currency
+            except Exception as e:
+                logger.warning(f"[yfinance] Could not determine currency for {ticker}: {e}")
+
             # ── Analyst Forward Estimates ─────────────────────────────────────
             try:
                 self._parse_forward_estimates(company, yt, info)
@@ -536,7 +561,8 @@ class YFinanceAdapter:
 
             # EV/EBIT — yfinance doesn't provide this directly, we calculate it.
             # Prefer TTM EBIT for currency; fall back to latest annual.
-            ev = company.enterprise_value
+            # Skipped for dual-currency companies: EV and statements differ in currency.
+            ev = company.enterprise_value if not _dual_ccy else None
             if ev:
                 if company.ttm_ebit and company.ttm_ebit > 0:
                     company.ev_ebit = ev / company.ttm_ebit
@@ -560,7 +586,8 @@ class YFinanceAdapter:
                     company.ev_sales = ev / la.revenue
 
             # FCF Yield
-            if company.fcf_yield is None and company.market_cap and company.latest_annual():
+            if (company.fcf_yield is None and company.market_cap
+                    and company.latest_annual() and not _dual_ccy):
                 la = company.latest_annual()
                 if la and la.fcf and company.market_cap > 0:
                     company.fcf_yield = la.fcf / company.market_cap

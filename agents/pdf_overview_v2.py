@@ -211,7 +211,10 @@ def _draw_header(canvas, doc, company: CompanyData, report_date: str):
     cur = company.currency_price or company.currency or ""
     price_str = (f"Price: {company.current_price:,.2f} {cur}"
                  if company.current_price else "Price n/a")
-    mcap_str  = (f"MCap: {_fmt_b(company.market_cap)} {company.currency or ''}"
+    # Market cap is in the trading currency (GBP, not pence, for GBp quotes) —
+    # company.currency can be the reporting currency for yfinance-sourced names.
+    from data_sources.currency_fallback import major_currency
+    mcap_str  = (f"MCap: {_fmt_b(company.market_cap)} {major_currency(cur) or ''}"
                  if company.market_cap else "")
 
     right_x = W - MR
