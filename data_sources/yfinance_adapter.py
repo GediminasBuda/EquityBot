@@ -530,7 +530,9 @@ class YFinanceAdapter:
             # from the chart metadata and the fundamentals-timeseries API.
             _dual_ccy = False
             try:
-                from .currency_fallback import fill_missing_currency, major_currency
+                from .currency_fallback import (
+                    fill_missing_currency, is_dual_currency, convert_market_data,
+                )
                 _hint = None
                 if not company.currency_price:
                     try:
@@ -542,11 +544,16 @@ class YFinanceAdapter:
                 # USD statements) so reports label the statements correctly and
                 # calculate_current_ratios() does not mix the two currencies.
                 # GBp vs GBP is the same currency, not a dual one.
-                if company.currency and company.currency_price:
-                    _dual_ccy = (major_currency(company.currency)
-                                 != major_currency(company.currency_price))
-                    if _dual_ccy:
-                        company.currency_financials = company.currency
+                _dual_ccy = is_dual_currency(company)
+                if _dual_ccy:
+                    convert_market_data(company)
+                    # Yahoo's trailingEps / revenuePerShare are per share in the
+                    # trading currency; the report shows them beside statement EPS.
+                    _fx = company.fx_rate_price_to_financials
+                    for _f in ("eps_ttm", "revenue_per_share"):
+                        _v = getattr(company, _f)
+                        if _v is not None:
+                            setattr(company, _f, _v * _fx if _fx else None)
             except Exception as e:
                 logger.warning(f"[yfinance] Could not determine currency for {ticker}: {e}")
 
@@ -1061,6 +1068,25 @@ class YFinanceAdapter:
         # Fallback to info fields if DataFrames were empty
         if fe.eps_diluted is None:
             fe.eps_diluted = _safe(info.get("forwardEps"), float)
+            eps_row = None
+
+        # Dual-currency companies: Yahoo gives estimates in the trading currency
+        # (INFY.NS: INR) while the statements are in another (USD). Convert them,
+        # or drop them when no exchange rate is available.
+        from .currency_fallback import is_dual_currency, major_currency
+        dual = is_dual_currency(company)
+        fx = company.fx_rate_price_to_financials if dual else None
+        if dual:
+            def _to_reporting(value, row):
+                ccy = row.get("currency") if row is not None else None
+                ccy = major_currency(ccy if isinstance(ccy, str) else company.currency_price)
+                if value is None or ccy == company.currency_financials:
+                    return value
+                if ccy == major_currency(company.currency_price) and fx:
+                    return value * fx
+                return None
+            fe.revenue = _to_reporting(fe.revenue, rev_row)
+            fe.eps_diluted = _to_reporting(fe.eps_diluted, eps_row)
 
         # Net income from EPS × shares (shares in millions → NI in millions)
         shares_m = company.shares_outstanding
@@ -1079,12 +1105,15 @@ class YFinanceAdapter:
                 fpe = _safe(info.get("forwardPE"), float)
                 if fpe and fpe > 0:
                     fe.pe_ratio = fpe
-                else:
+                elif not dual:
                     fe.pe_ratio = company.current_price / fe.eps_diluted
+                elif fx and company.market_cap and fe.net_income:
+                    fe.pe_ratio = company.market_cap * fx / fe.net_income
 
         # EV/Sales (current EV / forward revenue)
-        if company.enterprise_value and fe.revenue and fe.revenue > 0:
-            fe.ev_sales = company.enterprise_value / fe.revenue
+        _ev = company.enterprise_value_financials_ccy if dual else company.enterprise_value
+        if _ev and fe.revenue and fe.revenue > 0:
+            fe.ev_sales = _ev / fe.revenue
 
         # Only store if we got at least some useful data
         if fe.revenue is not None or fe.eps_diluted is not None:

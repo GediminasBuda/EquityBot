@@ -356,7 +356,13 @@ def _build_financial_table(company: CompanyData, styles: dict) -> Table:
     # instances may not have this field yet.
     _ev_ccy = getattr(company, "enterprise_value_financials_ccy", None)
     _ev = _ev_ccy if _ev_ccy is not None else company.enterprise_value
-    if _ev is None and company.market_cap is not None and company.net_debt is not None:
+    # Dual-currency company without an exchange rate: market cap (trading ccy)
+    # and statement figures cannot be combined — show n/a instead.
+    from data_sources.currency_fallback import is_dual_currency
+    _no_fx = _ev_ccy is None and is_dual_currency(company)
+    if _no_fx:
+        _ev = None
+    elif _ev is None and company.market_cap is not None and company.net_debt is not None:
         _ev = company.market_cap + company.net_debt
     # EV/Sales TTM: use ttm_revenue when available, otherwise fall back to
     # latest annual revenue — same denominator the peer table uses, so both
@@ -456,7 +462,7 @@ def _build_financial_table(company: CompanyData, styles: dict) -> Table:
     # regardless of what upstream set company.fcf_yield to. No-op (uses
     # company.fcf_yield unchanged) for the overwhelming majority of companies
     # where trading and reporting currency match, since _ev_ccy is None there.
-    _mc_ttm = company.market_cap
+    _mc_ttm = None if _no_fx else company.market_cap
     if _ev_ccy is not None and company.net_debt is not None:
         _mc_ttm = _ev_ccy - company.net_debt
     _fcf_yield_ttm = company.fcf_yield
@@ -616,12 +622,13 @@ def _build_peer_table(
         st = styles["table_cell"] if right else styles["table_label"]
         return Paragraph(str(text), st)
 
-    def _fmt_with_ccy(value, peer_ccy: str, anchor_ccy: str) -> str:
-        """Format a monetary value; append currency suffix when it differs from anchor."""
+    def _fmt_with_ccy(value, peer_ccy: str, anchor_ccy: str, force: bool = False) -> str:
+        """Format a monetary value; append currency suffix when it differs from
+        anchor, or always when force is set (row mixes two currencies)."""
         if value is None:
             return "n/a"
         base = _fmt_b(value)
-        if peer_ccy and peer_ccy != anchor_ccy:
+        if peer_ccy and (force or peer_ccy != anchor_ccy):
             return f"{base} {peer_ccy}"
         return base
 
@@ -638,7 +645,11 @@ def _build_peer_table(
         # the trading currency and would produce a meaningless ratio.
         _peer_ev_ccy = getattr(c, "enterprise_value_financials_ccy", None)
         _peer_ev = _peer_ev_ccy if _peer_ev_ccy is not None else c.enterprise_value
-        if _peer_ev is None and c.market_cap is not None and c.net_debt is not None:
+        from data_sources.currency_fallback import is_dual_currency
+        _row_dual = is_dual_currency(c)
+        if _peer_ev_ccy is None and _row_dual:
+            _peer_ev = None   # no exchange rate — never mix currencies
+        elif _peer_ev is None and c.market_cap is not None and c.net_debt is not None:
             _peer_ev = c.market_cap + c.net_debt
         _peer_evsales = None
         if _peer_ev and la and la.revenue and la.revenue > 0:
@@ -651,8 +662,8 @@ def _build_peer_table(
                 styles["table_label"]
             ),
             p_cell(c.ticker),
-            p_cell(_fmt_with_ccy(la.revenue if la else None, peer_ccy_fin, cur_fin), right=True),
-            p_cell(_fmt_with_ccy(c.market_cap, peer_ccy, cur), right=True),
+            p_cell(_fmt_with_ccy(la.revenue if la else None, peer_ccy_fin, cur_fin, _row_dual), right=True),
+            p_cell(_fmt_with_ccy(c.market_cap, peer_ccy, cur, _row_dual), right=True),
             p_cell(_fmt_pct(c.roe),         right=True),
             p_cell(_fmt_x(c.price_to_book), right=True),
             p_cell(_fmt_x(c.pe_ratio),      right=True),

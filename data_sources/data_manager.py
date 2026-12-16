@@ -140,6 +140,14 @@ class DataManager:
         # ── Cache check ───────────────────────────────────────────────────────
         if not force_refresh:
             cached = self._load_cache(ticker)
+            # Dual-currency entry without an exchange rate (cached before the
+            # conversion existed, or while the rate was unavailable): refetch.
+            if cached:
+                from .currency_fallback import is_dual_currency
+                if (is_dual_currency(cached)
+                        and getattr(cached, "fx_rate_price_to_financials", None) is None):
+                    logger.info(f"[DataManager] {ticker}: cached without FX rate, refetching")
+                    cached = None
             if cached:
                 logger.info(f"[DataManager] Cache hit: {ticker} ({cached.completeness_pct()}% complete)")
                 # If the cached payload predates the Stooq fallback and so has
@@ -486,6 +494,14 @@ class DataManager:
             if af.market_cap is None and af.price_year_end and af.shares_outstanding:
                 af.market_cap = af.price_year_end * af.shares_outstanding
             af.calculate_derived()
+        # Dual-currency companies (e.g. INFY.NS: INR price, USD statements):
+        # restate price-based figures in the reporting currency. Must run last,
+        # as the steps above combine price and statement figures as they are.
+        try:
+            from .currency_fallback import convert_market_data
+            convert_market_data(company)
+        except Exception as e:
+            logger.warning(f"[DataManager] FX conversion failed for {ticker}: {e}")
 
         # ── Fill scalar margins from latest annual data — only when EODHD didn't ──
         # EODHD Highlights (ProfitMargin, OperatingMarginTTM, ReturnOnEquityTTM etc.)
